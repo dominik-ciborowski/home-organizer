@@ -1,29 +1,37 @@
 # Home Organizer backend
 
-**Milestone 1 · Proposed for review** · [Class diagrams](#class-diagrams) · [API](#rest-api) · [Storage](#mongodb) · [Configuration](#configuration) · [Verification](#verification)
+**Milestone 1** · [Class diagrams](#class-diagrams) · [API](#rest-api) · [Storage](#mongodb) · [Configuration](#configuration) · [Verification](#verification)
 
 One Spring MVC application manages one shared household inventory. A product owns its quantity, category and barcode associations. Scanning first searches this inventory. Only an explicit lookup sends a barcode to Open Food Facts. The user reviews suggestions before creating a product.
 
-The standalone GitHub Pages app remains independent. Camera integration belongs to Milestone 3, household login to Milestone 4 and production deployment to Milestone 5. All paths and commands below describe the proposed implementation.
+Anyone who can reach the server can use the entire API. Limit access through the private network and Tailscale. Keep MongoDB private and never publish this application on the open internet.
+
+## Delivery plan
+
+1. **Backend (this branch)** — Spring MVC, MongoDB, lookup, OpenAPI, tests and CI.
+2. **Standalone preview** — Vue 3, TypeScript, Vite and Tailwind CSS on GitHub Pages. Store items in browser localStorage independently of the backend.
+3. **Scanning** — smartphone camera, local search, optional external suggestions and manual fallback.
+4. **Shared inventory** — connect the same UI to this API and refine mobile usability. Select LocalStorageInventoryService or RestInventoryService behind one InventoryService contract.
+5. **Home server** — one image containing the Vue build and Spring Boot, a separate MongoDB container, Docker Compose and the existing Caddy reverse proxy.
 
 ## Build and packages
 
-`backend/pom.xml` builds the executable JAR `io.github.dominikciborowski:home-organizer-backend:0.0.1-SNAPSHOT` with UTF-8, Java release 25 and the Spring Boot Maven plugin. Commit `backend/mvnw`, `mvnw.cmd` and `.mvn/wrapper/maven-wrapper.properties`. Use the [Spring Boot parent and dependency BOM](https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-dependencies/4.2.0/spring-boot-dependencies-4.2.0.pom) without overriding managed versions.
+`backend/pom.xml` builds the executable JAR `io.github.dominikciborowski:home-organizer-backend:0.0.1-SNAPSHOT` with UTF-8, Java release 25 and the Spring Boot Maven plugin. Use `backend/mvnw`, `mvnw.cmd` and `.mvn/wrapper/maven-wrapper.properties`. Use the [Spring Boot parent and dependency BOM](https://repo.maven.apache.org/maven2/org/springframework/boot/spring-boot-dependencies/4.2.0/spring-boot-dependencies-4.2.0.pom) without overriding managed versions.
 
 | Selection | Version |
 |---|---|
 | Temurin JDK / Maven Wrapper distribution | 25 LTS, maintained patch / 3.9.16 |
 | Spring Boot parent, starters and plugin | 4.2.0 |
-| Spring Framework / Security | 7.1.0 / 7.2.0 |
+| Spring Framework | 7.1.0 |
 | Spring Data BOM / MongoDB module / Java driver | 2026.1.0 / 5.2.0 / 5.13.0 |
 | Jakarta Validation / Hibernate Validator | 3.1.1 / 9.1.6.Final |
 | Jackson BOM | 3.1.8 |
 | Springdoc OpenAPI WebMVC UI, explicitly versioned | 3.3.0 |
 | JUnit Jupiter / Testcontainers | 6.1.3 / 2.0.5 |
 | Maven Compiler / Surefire / Failsafe | 3.16.0 / 3.6.1 / 3.6.1 |
-| MongoDB for Compose and integration tests | `mongo:8.0.16` provisional, review image security before use |
+| MongoDB for Compose and integration tests | `mongo:8.0.40` |
 
-Use Boot starters `webmvc`, `data-mongodb`, `validation`, `security`, `actuator` and `restclient` plus `springdoc-openapi-starter-webmvc-ui`. Test scope includes Boot's test, MVC, MongoDB and security test starters, `spring-boot-testcontainers`, `testcontainers-mongodb` and `testcontainers-junit-jupiter`.
+Use Boot starters `webmvc`, `data-mongodb`, `validation`, `actuator` and `restclient` plus `springdoc-openapi-starter-webmvc-ui`. Test scope includes Boot's test, MVC test starter, `spring-boot-testcontainers`, `testcontainers-mongodb` and `testcontainers-junit-jupiter`.
 
 `backend/src/main/java/io/github/dominikciborowski/homeorganizer/` contains `HomeOrganizerApplication` with configuration properties scanning. Tests mirror these packages under `backend/src/test/java/`. Place YAML in `backend/src/main/resources/`.
 
@@ -31,7 +39,7 @@ Use Boot starters `webmvc`, `data-mongodb`, `validation`, `security`, `actuator`
 |---|---|
 | `product` | Controller validates HTTP inputs. Service applies defaults, normalizes values, manages timestamps and maps documents to response records. Spring Data supplies the DAO. |
 | `barcode` | Controller and service coordinate external lookup. The client owns provider-specific JSON and HTTP behavior. |
-| `config` | Security, index creation, typed provider settings and HTTP client beans. |
+| `config` | Index creation, typed provider settings and HTTP client beans. |
 | `error` | Domain exceptions and global HTTP error translation. |
 
 Use constructor injection. Only the Spring Data repository needs a project-defined interface. Keep related CRUD, category, barcode and quantity rules together in `ProductService`.
@@ -92,7 +100,6 @@ class Product {
   -String unit
   -String location
   -String imageUrl
-  -LocalDate expirationDate
   -String notes
   -Attributes attributes
   -Instant createdAt
@@ -123,7 +130,6 @@ class CreateProductRequest {
   +Integer quantity
   +String unit
   +String imageUrl
-  +LocalDate expirationDate
   +String notes
   +Attributes attributes
 }
@@ -135,7 +141,6 @@ class UpdateProductRequest {
   +String category
   +String unit
   +String imageUrl
-  +LocalDate expirationDate
   +String notes
   +Attributes attributes
 }
@@ -154,7 +159,6 @@ class ProductResponse {
   +String unit
   +String location
   +String imageUrl
-  +LocalDate expirationDate
   +String notes
   +Attributes attributes
   +Instant createdAt
@@ -214,9 +218,6 @@ class BarcodeClientConfig {
 class MongoIndexConfig {
   +productIndexes(MongoTemplate template) ApplicationRunner
 }
-class SecurityConfig {
-  +securityFilterChain(HttpSecurity http) SecurityFilterChain
-}
 BarcodeController --> BarcodeLookupService
 BarcodeLookupService --> OpenFoodFactsClient
 BarcodeLookupService --> BarcodeLookupProperties
@@ -227,7 +228,6 @@ BarcodeClientConfig ..> RestClient : builds
 BarcodeClientConfig ..> BarcodeLookupProperties
 MongoIndexConfig ..> MongoTemplate
 MongoIndexConfig ..> Product
-SecurityConfig ..> SecurityFilterChain
 ```
 
 Use a synchronous GET to `/api/v2/product/{barcode}.json` with a configured User-Agent and selected fields `product_name,generic_name,brands,categories_tags,image_front_url`. Map available fields to suggestions, including one category and source `OPEN_FOOD_FACTS`. The client distinguishes an unknown product from a malformed provider response. It has no database dependency.
@@ -243,12 +243,11 @@ class GlobalExceptionHandler {
   +handleDuplicateBarcode(DuplicateBarcodeException ex) ProblemDetail
   +handleQuantityConflict(QuantityConflictException ex) ProblemDetail
   +handleBarcodeNotFound(BarcodeNotFoundException ex) ProblemDetail
-  +handleLookupUnavailable(BarcodeLookupUnavailableException ex) ProblemDetail
+  +handleBarcodeLookupUnavailable(BarcodeLookupUnavailableException ex) ProblemDetail
   +handleValidation(MethodArgumentNotValidException ex) ProblemDetail
-  +handleParameter(HandlerMethodValidationException ex) ProblemDetail
-  +handleUnreadableBody(HttpMessageNotReadableException ex) ProblemDetail
-  +handleDatabase(DataAccessResourceFailureException ex) ProblemDetail
-  +handleUnexpected(Exception ex) ProblemDetail
+  +handleHandlerMethodValidation(HandlerMethodValidationException ex) ProblemDetail
+  +handleHttpMessageNotReadable(HttpMessageNotReadableException ex) ProblemDetail
+  +handleDataAccessResourceFailure(DataAccessResourceFailureException ex) ProblemDetail
 }
 ProductService ..> ProductNotFoundException
 ProductService ..> DuplicateBarcodeException
@@ -281,23 +280,23 @@ The table gives method names with parameters in the diagrams above. Paths contai
 
 ### Input and response rules
 
-- Validate `id` as a canonical UUID string. Apply the same barcode normalization to writes and path parameters. Use one URL-encoded path segment.
+- Validate `id` as a lowercase canonical UUID string. Apply the same barcode normalization to writes and path parameters. Use one URL-encoded path segment.
 - POST accepts `{"name":"Whole milk"}`. Only the name is required. Generate ID, location and both timestamps on the server. An absent quantity defaults to one. Explicit zero is valid.
 - PUT replaces all editable details. Omitted optional details reset to null or the defaults below. Reject quantity and server-managed fields. DELETE permanently removes the document and frees its barcodes.
 - PATCH accepts `{"delta":-1}` or another nonzero integer in [−2147483647, 2147483647]. The controller passes the validated integer to the service.
-- Apply Jakarta Validation to bodies and method parameters. Reject unknown fields and numeric coercion from strings or fractions. Normalize before checking blank values. Use ISO dates, including past dates.
+- Apply Jakarta Validation to bodies and method parameters. Reject unknown fields and numeric coercion from strings or fractions. Normalize before checking blank values. ProductInputs centralizes request normalization and reusable validation rules.
 - Internal barcode retrieval never calls a provider. External lookup returns suggestions only. Fields other than barcode and source can be null. Map brand to `attributes.brand` on review. Unknown products return 404. Disabled lookup, timeouts, rate limits and provider failures return 503. Manual creation remains available.
 
 ### Errors
 
-Return RFC 9457 `application/problem+json` with stable `code` and optional field-level `errors`. Handle malformed JSON, invalid parameters and validation failures as 400. Map missing resources to 404 and barcode or quantity conflicts to 409. Shared failures include unavailable storage (503), unexpected errors (500) and security denials (401 or 403 as applicable). Preserve standard MVC statuses such as 405 and 415. Security handlers use the same structure outside MVC. Keep credentials, stack traces and raw provider or database errors out of responses.
+Return RFC 9457 `application/problem+json` with stable `code` and optional field-level `errors`. Handle malformed JSON, invalid parameters and validation failures as 400. Map missing resources to 404 and barcode or quantity conflicts to 409. Shared failures include unavailable storage (503) and unexpected errors (500, standard Boot error handling). Preserve standard MVC statuses such as 405 and 415. Keep credentials, stack traces and raw provider or database errors out of responses.
 
 ```json
 {
   "type": "urn:home-organizer:error:quantity-conflict",
-  "title": "Quantity adjustment rejected",
+  "title": "Conflict",
   "status": 409,
-  "detail": "There are too few items to remove that amount.",
+  "detail": "The adjustment would put the quantity outside the allowed range.",
   "instance": "/api/products/550e8400-e29b-41d4-a716-446655440000/quantity",
   "code": "QUANTITY_CONFLICT"
 }
@@ -305,7 +304,7 @@ Return RFC 9457 `application/problem+json` with stable `code` and optional field
 
 ## MongoDB
 
-Database `home_organizer` has one application collection, `products`. The following example uses Extended JSON. The response exposes `_id` as `id` and outputs timestamps as UTC ISO strings.
+Database `home_organizer` has one application collection, `products`. The example shows the logical fields in Extended JSON. Spring Data also writes a _class type hint and may omit null values. The response exposes `_id` as `id` and outputs timestamps as UTC ISO strings.
 
 ```json
 {
@@ -318,7 +317,6 @@ Database `home_organizer` has one application collection, `products`. The follow
   "unit": "pcs",
   "location": "default",
   "imageUrl": null,
-  "expirationDate": "2027-01-15",
   "notes": null,
   "attributes": {"volume": "1 L"},
   "createdAt": {"$date": "2026-12-14T10:00:00Z"},
@@ -331,9 +329,8 @@ Database `home_organizer` has one application collection, `products`. The follow
 | `_id`, `location` | UUID stored as string, fixed location `default` |
 | `name`, `category`, `unit` | Trimmed strings, maximum lengths 150, 100 and 30. Nonblank name. Blank category and unit default to `Uncategorized` and `pcs`. |
 | `quantity` | BSON int32, 0 to 2147483647. Keep the product at zero. |
-| `barcodes` | Default `[]`. Up to 50 nonblank strings of at most 128 characters each. Reject control characters, slash, backslash and path segments `.` or `..`. |
+| `barcodes` | Default `[]`. Up to 50 nonblank strings of at most 128 characters each. Reject control characters, semicolon, slash, backslash and path segments `.` or `..`. |
 | `description`, `notes`, `imageUrl` | Nullable strings, maximum lengths 2000, 5000 and 2048. Require absolute HTTP(S) image URLs with a host. |
-| `expirationDate` | Nullable `LocalDate` converted to ISO `YYYY-MM-DD` string without timezone conversion |
 | `attributes` | Default `{}`. Up to 50 string pairs, nonblank keys up to 100 characters, values up to 500. Reject dots, NUL and leading dollar signs in keys. |
 | `createdAt`, `updatedAt` | BSON dates from UTC instants. Preserve creation time and update modification time on every write. |
 
@@ -369,7 +366,7 @@ PUT uses `$set` for editable fields and `$currentDate` for the timestamp, leavin
 
 ## Configuration
 
-Proposed `backend/src/main/resources/application.yml`. The second YAML document activates only with the explicit `local` profile.
+Source: [application.yml](../backend/src/main/resources/application.yml). One configuration serves all environments.
 
 ```yaml
 spring:
@@ -381,6 +378,8 @@ spring:
     problemdetails:
       enabled: true
   jackson:
+    mapper:
+      allow-coercion-of-scalars: false
     deserialization:
       fail-on-unknown-properties: true
       accept-float-as-int: false
@@ -388,17 +387,6 @@ spring:
 server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8080}
-  servlet:
-    session:
-      timeout: ${SESSION_TIMEOUT:12h}
-      cookie:
-        http-only: true
-        secure: ${SESSION_COOKIE_SECURE:true}
-        same-site: lax
-  error:
-    include-message: never
-    include-stacktrace: never
-    include-binding-errors: never
 
 app:
   barcode-lookup:
@@ -423,9 +411,9 @@ management:
 
 springdoc:
   api-docs:
-    enabled: false
+    enabled: true
   swagger-ui:
-    enabled: false
+    enabled: true
 
 logging:
   level:
@@ -433,67 +421,43 @@ logging:
     io.github.dominikciborowski.homeorganizer: ${LOG_LEVEL_APP:INFO}
     org.springframework.data.mongodb: WARN
     org.mongodb.driver: WARN
-
----
-spring:
-  config:
-    activate:
-      on-profile: local
-server:
-  address: 127.0.0.1
-  servlet:
-    session:
-      cookie:
-        secure: false
-springdoc:
-  api-docs:
-    enabled: true
-  swagger-ui:
-    enabled: true
-    path: /swagger-ui.html
-    operations-sorter: method
-    tags-sorter: alpha
-logging:
-  level:
-    io.github.dominikciborowski.homeorganizer: DEBUG
 ```
 
 Bind `app.barcode-lookup` via validated `@ConfigurationProperties`. Require positive timeouts, an absolute provider URL and nonblank user agent. Configure the HTTP request factory with both timeouts. Disable external calls with `BARCODE_LOOKUP_ENABLED=false` to keep all barcodes local.
 
-Spring Boot loads packaged defaults, then applicable profile and external files. Set `SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/config/` to add a mounted `/config/application.yml` without replacing the default search paths. Environment variables such as `SPRING_MONGODB_URI` override YAML directly. Command-line properties take precedence over environment variables. Placeholder aliases such as `MONGODB_URI` apply when the corresponding YAML value contains that placeholder. Restart to pick up changes without rebuilding. Keep credentials outside Git.
+Spring Boot loads packaged defaults, then external files. Set `SPRING_CONFIG_ADDITIONAL_LOCATION=optional:file:/config/` to add a mounted `/config/application.yml` without replacing the default search paths. Environment variables such as `SPRING_MONGODB_URI` override YAML directly. Command-line properties take precedence over environment variables. Placeholder aliases such as `MONGODB_URI` apply when the corresponding YAML value contains that placeholder. Restart to pick up changes without rebuilding. Keep credentials outside Git.
 
-**Security boundary.** Outside `local`, deny application access until household authentication is configured. Expose only minimal health status. In `local`, permit loopback development requests to the API and documentation, restrict CSRF exemptions to local JSON API calls and avoid permissive CORS. Reject non-loopback local bindings even if overridden. Never expose this profile through a public proxy. Milestone 4 adds session login, configured accounts with BCrypt hashes and CSRF protection for authenticated writes.
 
 ## Local development
 
-Use JDK 25, Docker with Compose and the committed Maven Wrapper. The root `docker-compose.yml` will run only MongoDB with `127.0.0.1:${MONGODB_PORT:-27017}:27017`, persistent `mongodb_data:/data/db` and a `mongosh` ping health check. This unauthenticated database assumes a trusted local machine. When changing the host port, update `MONGODB_URI` too.
+Use JDK 25, Docker with Compose and the committed Maven Wrapper. The root `docker-compose.yml` runs only MongoDB with `127.0.0.1:${MONGODB_PORT:-27017}:27017`, persistent `mongodb_data:/data/db` and a `mongosh` ping health check. This development database assumes a trusted local machine. When changing the host port, update `MONGODB_URI` too.
 
 ```bash
 docker compose up -d --wait mongodb
 cd backend
-./mvnw spring-boot:run -Dspring-boot.run.profiles=local
+./mvnw spring-boot:run
 ```
 
 On Windows use `mvnw.cmd`. At `http://127.0.0.1:8080` check `/actuator/health`, explore `/swagger-ui.html` and inspect `/v3/api-docs`. Verify an empty inventory at `/api/products`. Stop the application and run `docker compose down` from the repository root to retain the volume.
 
 ## Verification
 
-Run `./mvnw clean verify` from `backend/`. Surefire runs `*Test` unit and MVC tests. Bind Failsafe to integration-test and verify for `*IT`. Use a disposable MongoDB Testcontainer with Spring Boot service connections, isolated from the developer volume.
+Run `./mvnw clean verify` from `backend/`. Surefire runs `*Test` provider unit tests. Bind Failsafe to integration-test and verify for `*IT`. Use a disposable MongoDB Testcontainer with Spring Boot service connections, isolated from the developer volume.
 
 | Test scope | Evidence required |
 |---|---|
-| JUnit, AssertJ and Mockito | Defaults, normalization, DTO mapping, date round-trips across timezones, invalid IDs and integer boundaries |
+| JUnit and AssertJ | Defaults, normalization, DTO mapping, invalid IDs and integer boundaries |
 | MockMvc and full API tests | All eight contracts, creation Location, empty list, replacement semantics, deletion, problem bodies and strict JSON types |
 | MongoDB integration | Required index, multiple empty arrays, exact matches on every barcode, leading zeros, duplicate rejection, self-update, release on deletion |
 | Concurrency | Synchronize competing writes. Verify one owner per barcode, no lost increments, no underflow or overflow, one successful final removal and preservation of quantity during PUT |
 | MockRestServiceServer and client failure tests | Success, missing fields, unknown code, disabled lookup, malformed payloads, throttling, simulated timeout, no persistence or live provider requirement |
-| Context and security | External property binding, invalid startup settings, local restrictions, default denial, minimal health, local Swagger and OpenAPI paths |
+| Context | Property binding and overrides, health, Swagger and OpenAPI paths |
 
 ### GitHub Actions
 
-Proposed `.github/workflows/backend-ci.yml` runs on pushes to any branch and pull requests into `main` affecting `backend/**`, `docker-compose.yml` or the workflow itself. Include manual dispatch. Use `ubuntu-24.04`, read-only contents permission and a 20-minute timeout.
+`.github/workflows/backend-ci.yml` runs on pushes to any branch and pull requests into `main` affecting `backend/**`, `docker-compose.yml` or the workflow itself. Include manual dispatch. Use `ubuntu-24.04`, read-only contents permission and a 20-minute timeout.
 
-1. Check out the commit and install Temurin 25 with Maven caching keyed by `backend/pom.xml`. Pin official actions to reviewed commit SHAs.
+1. Check out the commit and install Temurin 25 with Maven caching keyed by `backend/pom.xml`. Official actions use commit SHAs.
 2. Check Docker availability and wrapper executability. Run `./mvnw --batch-mode --no-transfer-progress clean verify` in `backend/`.
 3. Verify the executable JAR contains the Boot launcher and application classes. Upload Surefire and Failsafe reports on failure. Fail the job on test or packaging errors.
 
@@ -501,4 +465,4 @@ The workflow requires neither a running household database nor a frontend build.
 
 ## Review and limitations
 
-Whole units, last-write-wins detail editing and single-segment barcodes are deliberate MVP limits. External lookup sends the requested code to a third party and coverage varies. Production login and deployment remain separate milestones. Before implementation, confirm the proposed constraints. During implementation, verify a maintained MongoDB patch, action SHAs, dependency resolution, actual Boot property binding and integration tests. Keep these diagrams and the generated OpenAPI contract aligned with the code.
+Whole units, last-write-wins detail editing and single-segment barcodes are deliberate MVP limits. External lookup sends the requested code to a third party and coverage varies.
